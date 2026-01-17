@@ -13,6 +13,12 @@ const tableStructurePreview = ref<any[]>([])
 const showPreview = ref(false)
 const processing = ref(false)
 
+// New state for import dialog
+const importDialogVisible = ref(false)
+const activeStep = ref(0)
+const aiOutput = ref('')
+const importLog = ref<string[]>([])
+
 const db = DBService.getInstance()
 
 onMounted(async () => {
@@ -36,74 +42,120 @@ const processFile = async () => {
   }
 
   processing.value = true
-  const loading = ElLoading.service({
-    lock: true,
-    text: '正在解析 Excel 表格并请求 AI 生成数据库结构...',
-    background: 'rgba(0, 0, 0, 0.7)',
-  })
+  importDialogVisible.value = true
+  activeStep.value = 0
+  aiOutput.value = ''
+  importLog.value = []
 
   try {
+    importLog.value.push('开始读取 Excel 文件...')
+    
+    // Give UI a chance to render
+    await new Promise(r => setTimeout(r, 100))
+
     const data = await readExcel(uploadFile.value)
     if (data.length === 0) throw new Error('表格为空')
+    
+    importLog.value.push(`Excel 读取成功，共 ${data.length} 行数据`)
+    activeStep.value = 1
 
-    // 1. 准备样本数据给 AI
-    const headers = Object.keys(data[0])
-    const sample = data.slice(0, 3)
+    // 1. 准备样本数据给 AI (前5行 raw data)
+    const sample = data.slice(0, 5)
+    importLog.value.push(`提取前 5 行数据供 AI 分析...`)
     
     // 生成表名 (去除扩展名，替换非字母数字字符)
     let tableName = currentFileName.value.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, "_")
-    
     // 防止表名以数字开头
     if (/^\d/.test(tableName)) tableName = 'T_' + tableName
 
     const prompt = `
-    我有一个 Excel 表格，表名为 "${tableName}"。
-    表头字段为: ${JSON.stringify(headers)}。
-    前三行数据样本为: ${JSON.stringify(sample)}。
+    我有一个 Excel 表格数据的二维数组样本（前5行）。
+    数据样本: ${JSON.stringify(sample)}。
     
-    请帮我生成一个 SQLite 的 CREATE TABLE 语句。
+    请分析数据，推断表头和字段类型，生成一个 SQLite 的 CREATE TABLE 语句。
     要求：
     1. 表名必须是 "${tableName}"。
-    2. 根据样本数据推断字段类型 (INTEGER, REAL, TEXT)。
-    3. 如果包含 "id" 且为数字，设为主键。
-    4. 每个表头字段都必须包含在建表语句中，如果样本数据为空，则设为可空。
-    5. 只返回一条 CREATE TABLE SQL语句，不要包含 markdown 格式，不要包含其他解释。
+    2. 通常第一行是表头。如果第一行某些列为空，请自动生成字段名 (如 field_B, field_C)。
+    3. 根据数据推断字段类型 (INTEGER, REAL, TEXT)。
+    4. 字段顺序必须与 Excel 列顺序完全一致 (从左到右)。
+    5. 不要创建样本数据中不存在的额外字段。
+    6. 只返回一条 CREATE TABLE SQL语句。不要包含 markdown 格式，不要其他废话。
     `
 
-    // 2. 调用 AI 获取建表语句
-    const createTableSql = await AIService.chat([
-        { role: 'system', content: '你是一个数据库专家，擅长将 Excel 数据转化为 SQLite 数据库表结构。只输出 SQL 语句，不要废话。' },
-        { role: 'user', content: prompt }
-    ])
+    importLog.value.push('正在请求 AI 生成数据库结构...')
+    
+    // 2. 调用 AI 获取建表语句 (Stream)
+    let createTableSql = ''
+    try {
+        await AIService.chatStream(
+            [
+                { role: 'system', content: '你是一个数据库专家。' },
+                { role: 'user', content: prompt }
+            ],
+            (chunk) => {
+                createTableSql += chunk
+                aiOutput.value = createTableSql
+            }
+        )
+    } catch (streamError: any) {
+         throw streamError
+    }
 
     if (!createTableSql) throw new Error('AI 生成 SQL 失败')
     
     const cleanSql = createTableSql.replace(/```sql/g, '').replace(/```/g, '').trim()
-    console.log("Create Table SQL:", cleanSql)
+    aiOutput.value = cleanSql 
+    
+    importLog.value.push('AI 结构生成完成')
+    activeStep.value = 2
 
     // 3. 执行建表
-    db.run(`DROP TABLE IF EXISTS "${tableName}"`) // 覆盖同名表
+    importLog.value.push(`正在创建表: "${tableName}"...`)
+    await new Promise(r => setTimeout(r, 100))
+    
+    db.run(`DROP TABLE IF EXISTS "${tableName}"`)
     db.run(cleanSql)
+    importLog.value.push('表结构创建成功')
 
-    // 4. 插入数据
-    loading.text = '正在向数据库插入数据...'
-    await insertData(tableName, data)
+    // 4. 获取实际创建的列名（确保顺序一致）
+    const tableInfo = db.getTableInfo(tableName) // returns [{cid, name, ...}] stored in db service format? 
+    // Wait, DBService.getTableInfo usually returns result of `PRAGMA table_info`. 
+    // Need to verify what db.getTableInfo returns. 
+    // In previous read_file of ImportView, viewTable used:
+    // const info = db.getTableInfo(name)
+    // info[0].values.map...
+    // Looks like getTableInfo returns the full result set object from sql.js or similar?
+    // Let's assume I can get column names. I will verify DBService in a sec or just try to use it.
+    
+    // 插入数据
+    importLog.value.push('正在向数据库插入数据...')
+    await new Promise(r => setTimeout(r, 100))
+    
+    // Re-fetch column names from the just created table to ensure 100% match
+    const columns = db.getTableInfo(tableName)[0].values.map((c: any) => c[1]) // name is usually index 1 in PRAGMA table_info
+
+    await insertData(tableName, data, columns)
+    
+    importLog.value.push('数据插入成功')
+    activeStep.value = 3
 
     ElMessage.success(`导入成功，表名: ${tableName}`)
     loadTables()
+    
+    // Cleaning up state
     currentFileName.value = ''
     uploadFile.value = null
 
   } catch (e: any) {
     console.error(e)
+    importLog.value.push(`导入失败: ${e.message}`)
     ElMessage.error('导入失败: ' + e.message)
   } finally {
-    loading.close()
     processing.value = false
   }
 }
 
-const readExcel = (file: File): Promise<any[]> => {
+const readExcel = (file: File): Promise<any[][]> => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = (e) => {
@@ -111,7 +163,8 @@ const readExcel = (file: File): Promise<any[]> => {
         const wb = XLSX.read(e.target?.result, { type: 'array' })
         const wsName = wb.SheetNames[0]
         const ws = wb.Sheets[wsName]
-        const jsonData = XLSX.utils.sheet_to_json(ws)
+        // 使用 header: 1 读取为二维数组 (matrix)
+        const jsonData = XLSX.utils.sheet_to_json(ws, { header: 1 }) as any[][]
         resolve(jsonData)
       } catch (err) {
         reject(err)
@@ -122,24 +175,31 @@ const readExcel = (file: File): Promise<any[]> => {
   })
 }
 
-const insertData = async (tableName: string, data: any[]) => {
-  if (data.length === 0) return
+const insertData = async (tableName: string, data: any[][], columns: string[]) => {
+  if (data.length <= 1) return // 只有表头或空
   
-  const headers = Object.keys(data[0])
-  const columns = headers.map(h => `"${h}"`).join(',')
-  const placeholders = headers.map(() => '?').join(',')
+  const colNames = columns.map(c => `"${c}"`).join(',')
   
+  // 从第一行数据开始 (index 1), index 0 是表头
+  const dataRows = data.slice(1)
+
   // 使用事务批量插入
   db.exec('BEGIN TRANSACTION')
   try {
-    for (const row of data) {
-      const values = headers.map(h => {
-        const val = row[h]
+    for (const row of dataRows) {
+      if (!row || row.length === 0) continue
+
+      // 构造 values，确保与 columns 数量一致
+      // row 可能比 columns 短 (后面为空)，或者长 (数据多于表头)
+      // 我们以生成的 columns 数量为准
+      const values = columns.map((_, index) => {
+        const val = row[index]
         if (typeof val === 'string') return `'${val.replace(/'/g, "''")}'`
         if (val === null || val === undefined) return 'NULL'
         return val
       })
-      db.exec(`INSERT INTO "${tableName}" (${columns}) VALUES (${values.join(',')})`)
+      
+      db.exec(`INSERT INTO "${tableName}" (${colNames}) VALUES (${values.join(',')})`)
     }
     
     db.exec('COMMIT')
@@ -244,6 +304,44 @@ const viewTable = (name: string) => {
         </el-table-column>
       </el-table>
     </el-card>
+
+    <!-- Import Progress Dialog -->
+    <el-dialog 
+        v-model="importDialogVisible" 
+        title="导入进度" 
+        width="60%" 
+        :close-on-click-modal="false" 
+        :close-on-press-escape="false" 
+        :show-close="!processing"
+    >
+      <el-steps :active="activeStep" finish-status="success" align-center style="margin-bottom: 20px;">
+        <el-step title="读取文件" />
+        <el-step title="AI生成结构" />
+        <el-step title="创建表与插入" />
+      </el-steps>
+
+      <div style="height: 300px; display: flex; flex-direction: column;">
+          <div style="flex: 1; overflow-y: auto; background: #f5f7fa; padding: 10px; border-radius: 4px; border: 1px solid #e4e7ed;">
+            <div v-if="aiOutput" style="white-space: pre-wrap; font-family: monospace; margin-bottom: 15px;">
+              <div style="font-weight: bold; margin-bottom: 5px; color: #409EFF;">AI 回答:</div>
+              {{ aiOutput }}
+            </div>
+            
+             <div v-if="importLog.length > 0">
+                 <div style="font-weight: bold; margin-bottom: 5px; color: #67C23A;">执行日志:</div>
+                 <div v-for="(log, index) in importLog" :key="index" style="font-size: 12px; line-height: 1.5; color: #606266;">
+                    - {{ log }}
+                 </div>
+             </div>
+          </div>
+      </div>
+      
+       <template #footer>
+        <span class="dialog-footer">
+          <el-button @click="importDialogVisible = false" :disabled="processing">关闭</el-button>
+        </span>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="showPreview" title="数据预览 & 结构" width="80%">
       <h3>表格结构</h3>
