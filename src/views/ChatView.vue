@@ -18,6 +18,7 @@ const db = DBService.getInstance()
 const messages = ref<Message[]>([])
 const userInput = ref('')
 const searchResults = ref<SearchResult[]>([])
+const searchLogs = ref<string[]>([])
 const loading = ref(false)
 const isListening = ref(false)
 let recognition: any = null
@@ -26,6 +27,11 @@ onMounted(async () => {
   await db.init()
   initSpeechRecognition()
 })
+
+const addLog = (msg: string) => {
+  const time = new Date().toLocaleTimeString()
+  searchLogs.value.push(`[${time}] ${msg}`)
+}
 
 const initSpeechRecognition = () => {
   if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
@@ -74,71 +80,120 @@ const sendMessage = async () => {
   userInput.value = ''
   loading.value = true
   searchResults.value = [] // Clear previous results
+  searchLogs.value = [] // Clear previous logs
+  addLog(`开始处理用户请求: "${text}"`)
 
   try {
-    // 1. Ask AI to extract keywords
-    const keywordPrompt = `
+    // 1. Gather Schema Info
+    const tables = db.getTables()
+    const schemaList: string[] = []
+    for (const table of tables) {
+      const info = db.getTableInfo(table)
+      const columns = info[0].values.map((v: any) => v[1])
+      schemaList.push(`Table: ${table}, Columns: [${columns.join(', ')}]`)
+    }
+    const schemaContext = schemaList.join('\n')
+    addLog(`获取表结构完成，共 ${tables.length} 张表`)
+
+    // 2. Ask AI to generate query plan
+    const planPrompt = `
       用户输入: "${text}"
-      请提取其中的核心查询关键词。
-      如果包含人名、特定的属性值（如“党员”、“男”等），请提取出来。
       
-      格式要求：只返回一个 JSON 字符串数组，例如 ["张三", "党员"]。不要包含其他文字。
+      数据库表结构:
+      ${schemaContext}
+      
+      请根据用户输入和表结构，生成查询计划。
+      返回格式必须是 JSON 数组，包含以下字段：
+      - tableName: 需要查询的表名
+      - conditions: 查询条件数组，每个条件包含:
+        - column: 字段名
+        - value: 查询值
+        - operator: 操作符 (LIKE, =, >, <, >=, <=, !=)，默认为 LIKE
+      
+      示例:
+      [
+        {
+          "tableName": "Student",
+          "conditions": [
+             { "column": "Name", "value": "张三", "operator": "LIKE" },
+             { "column": "Age", "value": "20", "operator": ">" }
+          ]
+        }
+      ]
+      
+      注意:
+      1. 如果用户意图是查询全部，conditions 为空数组。
+      2. 这是一个 SQLite 数据库。
+      3. value 不要包含 % 符号，我会自动处理模糊查询。
+      4. 只返回 JSON 数组，不要 markdown。
+      5. 不要输出\`\`\`json 和 \`\`\`以免解析错误。
     `
-    const keywordResp = await AIService.chat([
-        { role: 'system', content: '你是关键词提取助手。只返回 JSON 数组。' },
-        { role: 'user', content: keywordPrompt }
+    
+    addLog('正在请求AI生成查询计划...')
+    const planResp = await AIService.chat([
+        { role: 'system', content: '你是数据库查询专家。仅返回 JSON。' },
+        { role: 'user', content: planPrompt }
     ])
     
-    let keywords: string[] = []
+    let queryPlans: any[] = []
     try {
-      keywords = JSON.parse(keywordResp || '[]')
+      const jsonStr = planResp?.replace(/```json|```/g, '').trim() || '[]'
+      queryPlans = JSON.parse(jsonStr)
     } catch (e) {
-      console.warn("Could not parse keywords JSON", keywordResp)
-      // Fallback: use the input as keyword if parsing fails
-      keywords = [text] 
+      console.warn("Parse plan failed", e)
+      addLog('解析查询计划失败')
     }
+    addLog(`AI计划: ${JSON.stringify(queryPlans)}`)
     
-    // 2. Search in DB
-    const tables = db.getTables()
+    // 3. Execute Query Plan
     const allResults: SearchResult[] = []
     
-    for (const table of tables) {
-      // Get columns to search
-      const info = db.getTableInfo(table)
-      // info[0].values uses index 1 for name
-      const columns = info[0].values.map((v: any) => v[1]) as string[]
-      
-      // Construct WHERE clause
-      // OR relation between multiple keywords? Or AND? 
-      // Requirement says "match keywords". Usually user implies AND (Person IS ZhangSan AND Person IS DangYuan).
-      // But simple implementation might match ANY keyword.
-      // Let's try to match ALL keywords in the row (in ANY column).
-      // Logic: For each row, check if it contains ALL keywords across its columns.
-      // SQL: WHERE (col1 LIKE '%k1%' OR col2 LIKE '%k1%') AND (col1 LIKE '%k2%' OR col2 LIKE '%k2%')
-      
-      const conditions = keywords.map(kw => {
-        const colConditions = columns.map(col => `"${col}" LIKE '%${kw}%'`).join(' OR ')
-        return `(${colConditions})`
-      }).join(' AND ')
-      
-      const sql = `SELECT * FROM "${table}" WHERE ${conditions}`
-      try {
-        const res = db.exec(sql)
-        if (res.length > 0) {
-           const resultCols = res[0].columns
-           const rows = res[0].values.map((v: any[]) => {
-               const row: any = {}
-               resultCols.forEach((c, i) => row[c] = v[i])
-               return row
-           })
-           allResults.push({ tableName: table, rows })
-        }
-      } catch (e) {
-        console.error(`Error querying table ${table}`, e)
-      }
+    if (queryPlans.length === 0) {
+        addLog('未生成有效查询计划')
     }
-    
+
+    for (const plan of queryPlans) {
+        const { tableName, conditions } = plan
+        // Double check table exists
+        if (!tables.includes(tableName)) {
+            addLog(`表 ${tableName} 不存在，跳过`)
+            continue
+        }
+        
+        let sql = `SELECT * FROM "${tableName}"`
+        if (conditions && conditions.length > 0) {
+            const whereClause = conditions.map((c: any) => {
+                const op = c.operator || 'LIKE'
+                const val = op.toUpperCase() === 'LIKE' ? `%${c.value}%` : c.value
+                return `"${c.column}" ${op} '${val}'`
+            }).join(' AND ')
+            sql += ` WHERE ${whereClause}`
+        } else {
+            sql += ` LIMIT 100`
+        }
+        
+        addLog(`[${tableName}] SQL: ${sql}`)
+        try {
+            const res = db.exec(sql)
+            if (res.length > 0 && res[0].values.length > 0) {
+               const resultCols = res[0].columns
+               const rows = res[0].values.map((v: any[]) => {
+                   const row: any = {}
+                   resultCols.forEach((c: string, i: number) => row[c] = v[i])
+                   return row
+               })
+               addLog(`[${tableName}] 命中 ${rows.length} 条记录`)
+               allResults.push({ tableName: tableName, rows })
+            } else {
+               addLog(`[${tableName}] 未找到匹配记录`)
+            }
+        } catch (e: any) {
+            addLog(`[${tableName}] 查询出错: ${e.message}`)
+        }
+    }
+
     searchResults.value = allResults
+    addLog(`查询完成，共找到 ${allResults.reduce((acc, curr) => acc + curr.rows.length, 0)} 条相关记录`)
     
     // 3. AI Summarize
     // If results are too large, truncate
@@ -156,12 +211,16 @@ const sendMessage = async () => {
       请结合查询结果回答用户问题。如果结果为空，请说明没有找到相关信息。
     `
     
-    const aiResponse = await AIService.chat([
+    messages.value.push({ role: 'assistant', content: '' })
+    const lastMsgIndex = messages.value.length - 1
+
+    await AIService.chatStream([
         { role: 'system', content: '你是一个智能数据助手。请根据提供的数据库查询结果回答用户问题。' },
         { role: 'user', content: summaryPrompt }
-    ])
-
-    messages.value.push({ role: 'assistant', content: aiResponse || '无回答' })
+    ], (chunk) => {
+        messages.value[lastMsgIndex].content += chunk
+        scrollToBottom()
+    })
 
   } catch (e: any) {
     ElMessage.error(e.message)
@@ -191,10 +250,12 @@ const scrollToBottom = () => {
               <span>数据库查询结果</span>
             </div>
           </template>
-          <div v-if="searchResults.length === 0" class="empty-state">
-            暂无查询结果
+          <div class="logs-container" v-if="searchLogs.length > 0">
+            <div v-for="(log, index) in searchLogs" :key="index" class="log-item">
+              {{ log }}
+            </div>
           </div>
-          <div v-else class="results-container">
+          <div v-if="searchResults.length > 0" class="results-container">
             <div v-for="res in searchResults" :key="res.tableName" class="table-result">
               <h4>表: {{ res.tableName }} ({{ res.rows.length }}行)</h4>
               <el-table :data="res.rows" border size="small" max-height="300">
@@ -207,6 +268,9 @@ const scrollToBottom = () => {
                 />
               </el-table>
             </div>
+          </div>
+          <div v-if="searchResults.length === 0 && searchLogs.length === 0" class="empty-state">
+            暂无查询结果
           </div>
         </el-card>
       </el-col>
@@ -278,6 +342,31 @@ const scrollToBottom = () => {
 .results-container {
   overflow-y: auto;
   flex: 1;
+}
+
+.logs-container {
+  padding: 10px;
+  background-color: #2b2b2b;
+  color: #ddd;
+  border-radius: 4px;
+  margin-bottom: 10px;
+  font-family: 'Consolas', 'Monaco', monospace;
+  font-size: 12px;
+  max-height: 250px;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+
+.log-item {
+  margin-bottom: 4px;
+  line-height: 1.4;
+  word-break: break-all;
+  border-bottom: 1px solid #333;
+  padding-bottom: 2px;
+}
+
+.log-item:last-child {
+  border-bottom: none;
 }
 
 .table-result {
