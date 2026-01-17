@@ -1,42 +1,5 @@
-# excleManager
-
-This template should help get you started developing with Vue 3 in Vite.
-
-## Recommended IDE Setup
-
-[VS Code](https://code.visualstudio.com/) + [Vue (Official)](https://marketplace.visualstudio.com/items?itemName=Vue.volar) (and disable Vetur).
-
-## Recommended Browser Setup
-
-- Chromium-based browsers (Chrome, Edge, Brave, etc.):
-  - [Vue.js devtools](https://chromewebstore.google.com/detail/vuejs-devtools/nhdogjmejiglipccpnnnanhbledajbpd)
-  - [Turn on Custom Object Formatter in Chrome DevTools](http://bit.ly/object-formatters)
-- Firefox:
-  - [Vue.js devtools](https://addons.mozilla.org/en-US/firefox/addon/vue-js-devtools/)
-  - [Turn on Custom Object Formatter in Firefox DevTools](https://fxdx.dev/firefox-devtools-custom-object-formatters/)
-
-## Type Support for `.vue` Imports in TS
-
-TypeScript cannot handle type information for `.vue` imports by default, so we replace the `tsc` CLI with `vue-tsc` for type checking. In editors, we need [Volar](https://marketplace.visualstudio.com/items?itemName=Vue.volar) to make the TypeScript language service aware of `.vue` types.
-
-## Customize configuration
-
-See [Vite Configuration Reference](https://vite.dev/config/).
-
-## Project Setup
-
-```sh
-npm install
-```
-
-### Compile and Hot-Reload for Development
-
-```sh
-npm run dev
-```
-
-### Type-Check, Compile and Minify for Production
-
-```sh
-npm run build
-```
+现在已经建好了vue框架，帮我写一个接入ai的excel查询工具，形式为纯前端的静态网页+使用sqlite数据库。
+需要实现的功能有：
+一个设置页面：可以配置ai接口
+一个文件导入界面：使用sqlite进行存储，用户上传excle表格，先调用解析工具将表格初步解析，然后将解析结果发给ai，由ai生成sql插入语句，然后执行将此表插入到sqlite。同时，用户可以在此页面管理已经有的表格，例如删除，查看表结构等。
+一个对话页面：用户语音转文字或者打字输入需求，例如“告诉我张三是不是党员”。使用大模型通过写好提示词，分析用户意图，选取其中的关键词例如“张三”，“党员”。将此关键词在数据库中的每个表查询，并且返回匹配到的数据行。返回结果时先返回原本的查询结果（来自数据库的），又要调用大模型结合用户问题和查询结果进行一个总结回答。这两个回答要分别放在此页面的两个窗口中，比如把数据库查询结果放左边，对话框放右边。
