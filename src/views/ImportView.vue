@@ -53,87 +53,100 @@ const processFile = async () => {
     // Give UI a chance to render
     await new Promise(r => setTimeout(r, 100))
 
-    const data = await readExcel(uploadFile.value)
-    if (data.length === 0) throw new Error('表格为空')
+    const sheets = await readExcel(uploadFile.value)
+    if (sheets.length === 0) throw new Error('表格为空或无工作表')
     
-    importLog.value.push(`Excel 读取成功，共 ${data.length} 行数据`)
+    importLog.value.push(`Excel 读取成功，共 ${sheets.length} 个工作表`)
     activeStep.value = 1
 
-    // 1. 准备样本数据给 AI (前5行 raw data)
-    const sample = data.slice(0, 5)
-    importLog.value.push(`提取前 5 行数据供 AI 分析...`)
-    
-    // 生成表名 (去除扩展名，替换非字母数字字符)
-    let tableName = currentFileName.value.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, "_")
-    // 防止表名以数字开头
-    if (/^\d/.test(tableName)) tableName = 'T_' + tableName
+    const baseFileName = currentFileName.value.replace(/\.[^/.]+$/, "").replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, "_")
 
-    const prompt = `
-    我有一个 Excel 表格数据的二维数组样本（前5行）。
-    数据样本: ${JSON.stringify(sample)}。
-    
-    请分析数据，推断表头和字段类型，生成一个 SQLite 的 CREATE TABLE 语句。
-    要求：
-    1. 表名必须是 "${tableName}"。
-    2. 通常第一行是表头。如果第一行某些列为空，请自动生成字段名 (如 field_B, field_C)。
-    3. 必须确保列名唯一：如果发现多行嵌套的表头名称，请合理调整列名，以避免 "duplicate column name" 错误。
-    4. 根据数据推断字段类型 (INTEGER, REAL, TEXT)。
-    5. 字段顺序必须与 Excel 列顺序完全一致 (从左到右)。
-    6. 不要创建样本数据中不存在的额外字段。
-    7. 只返回一条 CREATE TABLE SQL语句。不要包含 markdown 格式，不要其他废话。
-    `
+    for (const sheet of sheets) {
+      const { sheetName, data } = sheet
+      if (data.length === 0) {
+        importLog.value.push(`工作表 [${sheetName}] 为空，跳过`)
+        continue
+      }
 
-    importLog.value.push('正在请求 AI 生成数据库结构...')
-    
-    // 2. 调用 AI 获取建表语句 (Stream)
-    let createTableSql = ''
-    try {
-        await AIService.chatStream(
-            [
-                { role: 'system', content: '你是一个数据库专家。' },
-                { role: 'user', content: prompt }
-            ],
-            (chunk) => {
-                createTableSql += chunk
-                aiOutput.value = createTableSql
-            }
-        )
-    } catch (streamError: any) {
-         throw streamError
+      importLog.value.push(`--------------------------------`)
+      importLog.value.push(`开始处理工作表: ${sheetName}`)
+
+      // 1. 准备样本数据给 AI (前5行 raw data)
+      const sample = data.slice(0, 5)
+      
+      // 生成表名: 如果只有一个 Sheet 则使用文件名，否则使用 文件名_Sheet名
+      // sanitize sheet name
+      const safeSheetName = sheetName.replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, "_")
+      
+      let tableName = sheets.length === 1 ? baseFileName : `${baseFileName}_${safeSheetName}`
+      
+      // 防止表名以数字开头
+      if (/^\d/.test(tableName)) tableName = 'T_' + tableName
+
+      const prompt = `
+      我有一个 Excel 表格数据的二维数组样本（前5行）。
+      数据样本: ${JSON.stringify(sample)}。
+      
+      请分析数据，推断表头和字段类型，生成一个 SQLite 的 CREATE TABLE 语句。
+      要求：
+      1. 表名必须是 "${tableName}"。
+      2. 通常第一行是表头。如果第一行某些列为空，请自动生成字段名 (如 field_B, field_C)。
+      3. 必须确保列名唯一：如果发现多行嵌套的表头名称，请合理调整列名，以避免 "duplicate column name" 错误。
+      4. 根据数据推断字段类型 (INTEGER, REAL, TEXT)。
+      5. 字段顺序必须与 Excel 列顺序完全一致 (从左到右)。
+      6. 不要创建样本数据中不存在的额外字段。
+      7. 只返回一条 CREATE TABLE SQL语句。不要包含 markdown 格式，不要其他废话。
+      `
+
+      importLog.value.push(`正在分析 [${sheetName}] 结构...`)
+      
+      // 2. 调用 AI 获取建表语句 (Stream)
+      let createTableSql = ''
+      try {
+          await AIService.chatStream(
+              [
+                  { role: 'system', content: '你是一个数据库专家。' },
+                  { role: 'user', content: prompt }
+              ],
+              (chunk) => {
+                  createTableSql += chunk
+                  aiOutput.value = createTableSql
+              }
+          )
+      } catch (streamError: any) {
+           throw streamError
+      }
+
+      if (!createTableSql) throw new Error(`AI 生成 [${sheetName}] SQL 失败`)
+      
+      const cleanSql = createTableSql.replace(/```sql/g, '').replace(/```/g, '').trim()
+      aiOutput.value = cleanSql 
+      
+      importLog.value.push(`[${sheetName}] AI 结构生成完成`)
+      
+      // 3. 执行建表
+      await new Promise(r => setTimeout(r, 100))
+      
+      db.run(`DROP TABLE IF EXISTS "${tableName}"`)
+      db.run(cleanSql)
+      importLog.value.push(`表 "${tableName}" 创建成功`)
+
+      // 4. 获取实际创建的列名（确保顺序一致）
+      const tableInfo = db.getTableInfo(tableName) 
+      
+      // 插入数据
+      importLog.value.push(`正在向 "${tableName}" 插入数据...`)
+      await new Promise(r => setTimeout(r, 100))
+      
+      const columns = db.getTableInfo(tableName)[0].values.map((c: any) => c[1])
+
+      await insertData(tableName, data, columns)
+      
+      importLog.value.push(`[${sheetName}] 数据插入成功`)
     }
 
-    if (!createTableSql) throw new Error('AI 生成 SQL 失败')
-    
-    const cleanSql = createTableSql.replace(/```sql/g, '').replace(/```/g, '').trim()
-    aiOutput.value = cleanSql 
-    
-    importLog.value.push('AI 结构生成完成')
-    activeStep.value = 2
-
-    // 3. 执行建表
-    importLog.value.push(`正在创建表: "${tableName}"...`)
-    await new Promise(r => setTimeout(r, 100))
-    
-    db.run(`DROP TABLE IF EXISTS "${tableName}"`)
-    db.run(cleanSql)
-    importLog.value.push('表结构创建成功')
-
-    // 4. 获取实际创建的列名（确保顺序一致）
-    const tableInfo = db.getTableInfo(tableName) 
-    
-    // 插入数据
-    importLog.value.push('正在向数据库插入数据...')
-    await new Promise(r => setTimeout(r, 100))
-    
-    // Re-fetch column names from the just created table to ensure 100% match
-    const columns = db.getTableInfo(tableName)[0].values.map((c: any) => c[1]) // name is usually index 1 in PRAGMA table_info
-
-    await insertData(tableName, data, columns)
-    
-    importLog.value.push('数据插入成功')
     activeStep.value = 3
-
-    ElMessage.success(`导入成功，表名: ${tableName}`)
+    ElMessage.success(`导入成功`)
     loadTables()
     
     // Cleaning up state
@@ -149,17 +162,17 @@ const processFile = async () => {
   }
 }
 
-const readExcel = (file: File): Promise<any[][]> => {
+const readExcel = (file: File): Promise<{ sheetName: string; data: any[][] }[]> => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = (e) => {
       try {
         const wb = XLSX.read(e.target?.result, { type: 'array' })
-        const wsName = wb.SheetNames[0]
-        const ws = wb.Sheets[wsName]
-        // 使用 header: 1 读取为二维数组 (matrix)
-        const jsonData = XLSX.utils.sheet_to_json(ws, { header: 1 }) as any[][]
-        resolve(jsonData)
+        const result = wb.SheetNames.map(name => ({
+          sheetName: name,
+          data: XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1 }) as any[][]
+        }))
+        resolve(result)
       } catch (err) {
         reject(err)
       }
