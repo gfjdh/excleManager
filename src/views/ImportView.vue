@@ -76,10 +76,11 @@ const processFile = async () => {
     要求：
     1. 表名必须是 "${tableName}"。
     2. 通常第一行是表头。如果第一行某些列为空，请自动生成字段名 (如 field_B, field_C)。
-    3. 根据数据推断字段类型 (INTEGER, REAL, TEXT)。
-    4. 字段顺序必须与 Excel 列顺序完全一致 (从左到右)。
-    5. 不要创建样本数据中不存在的额外字段。
-    6. 只返回一条 CREATE TABLE SQL语句。不要包含 markdown 格式，不要其他废话。
+    3. 必须确保列名唯一：如果发现多行嵌套的表头名称，请合理调整列名，以避免 "duplicate column name" 错误。
+    4. 根据数据推断字段类型 (INTEGER, REAL, TEXT)。
+    5. 字段顺序必须与 Excel 列顺序完全一致 (从左到右)。
+    6. 不要创建样本数据中不存在的额外字段。
+    7. 只返回一条 CREATE TABLE SQL语句。不要包含 markdown 格式，不要其他废话。
     `
 
     importLog.value.push('正在请求 AI 生成数据库结构...')
@@ -118,14 +119,7 @@ const processFile = async () => {
     importLog.value.push('表结构创建成功')
 
     // 4. 获取实际创建的列名（确保顺序一致）
-    const tableInfo = db.getTableInfo(tableName) // returns [{cid, name, ...}] stored in db service format? 
-    // Wait, DBService.getTableInfo usually returns result of `PRAGMA table_info`. 
-    // Need to verify what db.getTableInfo returns. 
-    // In previous read_file of ImportView, viewTable used:
-    // const info = db.getTableInfo(name)
-    // info[0].values.map...
-    // Looks like getTableInfo returns the full result set object from sql.js or similar?
-    // Let's assume I can get column names. I will verify DBService in a sec or just try to use it.
+    const tableInfo = db.getTableInfo(tableName) 
     
     // 插入数据
     importLog.value.push('正在向数据库插入数据...')

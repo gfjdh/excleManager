@@ -199,7 +199,9 @@ const sendMessage = async () => {
     // If results are too large, truncate
     const summaryData = allResults.map(r => ({
         table: r.tableName,
-        data: r.rows.slice(0, 10) // Limit context
+        totalRows: r.rows.length,
+        data: r.rows.slice(0, 10), // Limit context
+        note: r.rows.length > 10 ? `已省略后续结果，仅显示前10条，共${r.rows.length}条` : '显示所有结果'
     }))
     
     const summaryPrompt = `
@@ -208,7 +210,7 @@ const sendMessage = async () => {
       数据库查询结果 (JSON):
       ${JSON.stringify(summaryData)}
       
-      请结合查询结果回答用户问题。如果结果为空，请说明没有找到相关信息。
+      请结合查询结果回答用户问题。数据中包含每个表查到的总行数(totalRows)和前10行详细结果(data)。如果不止10行，会提示有省略的数据。如果结果为空，请说明没有找到相关信息。
     `
     
     messages.value.push({ role: 'assistant', content: '' })
